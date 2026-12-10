@@ -1,0 +1,9 @@
+.venv
+backend/.venv
+frontend/.venv
+backend/.env
+backend/data/sessions
+__pycache__
+**/__pycache__
+.pytest_cache
+.git

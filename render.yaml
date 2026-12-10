@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: analytix
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /_stcore/health
+    envVars:
+      - key: GOOGLE_API_KEY
+        sync: false
+      - key: ADK_MODEL
+        value: gemini-3.5-flash-lite
+      - key: KAGGLE_USERNAME
+        sync: false
+      - key: KAGGLE_KEY
+        sync: false
+      - key: DEFAULT_SAMPLE_ROWS
+        value: "500"
+      - key: MAX_SAMPLE_ROWS
+        value: "1000"

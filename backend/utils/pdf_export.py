@@ -1,0 +1,236 @@
+from __future__ import annotations
+
+import io
+from datetime import datetime
+from pathlib import Path
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from fpdf import FPDF
+
+from schemas import ChartSpec, DashboardSpec
+
+
+def _latin1_safe(text: str | None) -> str:
+    if not text:
+        return ""
+    replacements = {
+        "—": "-",
+        "–": "-",
+        "→": "->",
+        "•": "*",
+        "√": "sqrt",
+        "×": "x",
+        "’": "'",
+        "‘": "'",
+        "“": '"',
+        "”": '"',
+        "≤": "<=",
+        "≥": ">=",
+    }
+    out = str(text)
+    for k, v in replacements.items():
+        out = out.replace(k, v)
+    return out.encode("latin-1", errors="replace").decode("latin-1")
+
+
+def _render_chart_png(chart: ChartSpec) -> bytes:
+    """Render a high-DPI matplotlib PNG for a ChartSpec matching Analytix branding."""
+    fig, ax = plt.subplots(figsize=(6.8, 3.2), dpi=160)
+    fig.patch.set_facecolor("#FFFFFF")
+    ax.set_facecolor("#F8FAFC")
+
+    data = chart.data or []
+    palette = ["#10B981", "#38BDF8", "#F59E0B", "#A78BFA", "#334155"]
+
+    if not data:
+        ax.text(0.5, 0.5, "No chart data available", ha="center", va="center", color="#475569")
+        ax.axis("off")
+    else:
+        x_vals = [d.get(chart.x_key) for d in data]
+        ctype = chart.type
+
+        if ctype == "pie":
+            y_vals = [float(d.get(chart.y_keys[0]) or 0) for d in data]
+            labels = [str(x)[:18] for x in x_vals]
+            ax.pie(
+                y_vals,
+                labels=labels,
+                autopct="%1.1f%%",
+                startangle=140,
+                colors=palette[: len(y_vals)],
+                wedgeprops={"width": 0.58, "edgecolor": "#FFFFFF"},
+                textprops={"fontsize": 8, "color": "#0F172A"},
+            )
+        elif ctype == "scatter":
+            xs = [float(x or 0) for x in x_vals]
+            ys = [float(d.get(chart.y_keys[0]) or 0) for d in data]
+            ax.scatter(xs, ys, color="#F59E0B", edgecolors="#090D16", alpha=0.85, s=34)
+        elif ctype in {"bar", "histogram"}:
+            y_vals = [float(d.get(chart.y_keys[0]) or 0) for d in data]
+            labels = [str(x)[:16] for x in x_vals]
+            color = "#38BDF8" if ctype == "histogram" else "#10B981"
+            ax.bar(range(len(labels)), y_vals, color=color, edgecolor="#090D16", linewidth=0.4)
+            step = max(1, len(labels) // 8)
+            ax.set_xticks(range(0, len(labels), step))
+            ax.set_xticklabels([labels[i] for i in range(0, len(labels), step)], rotation=28, ha="right", fontsize=7.5)
+        else:
+            # line / area
+            xs_idx = list(range(len(x_vals)))
+            for idx, yk in enumerate(chart.y_keys):
+                ys = [float(d.get(yk) or 0) for d in data]
+                c = palette[idx % len(palette)]
+                ax.plot(xs_idx, ys, label=yk.replace("_", " "), color=c, linewidth=2.0)
+                if ctype == "area":
+                    ax.fill_between(xs_idx, ys, color=c, alpha=0.16)
+            step = max(1, len(x_vals) // 7)
+            ax.set_xticks(range(0, len(x_vals), step))
+            ax.set_xticklabels([str(x_vals[i])[:12] for i in range(0, len(x_vals), step)], rotation=25, ha="right", fontsize=7.5)
+            if len(chart.y_keys) > 1:
+                ax.legend(fontsize=7.5, frameon=False)
+
+        if ctype != "pie":
+            ax.set_xlabel(_latin1_safe(chart.x_label or chart.x_key), fontsize=8.5, color="#1E293B")
+            ax.set_ylabel(_latin1_safe(chart.y_label or ", ".join(chart.y_keys)), fontsize=8.5, color="#1E293B")
+            ax.grid(axis="y", linestyle="--", alpha=0.35, color="#94A3B8")
+            ax.spines["top"].set_visible(False)
+            ax.spines["right"].set_visible(False)
+            ax.tick_params(axis="y", labelsize=8)
+
+    ax.set_title(_latin1_safe(f"{chart.title} ({chart.type})"), fontsize=10, fontweight="bold", color="#081A33", pad=8)
+    plt.tight_layout()
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=160)
+    plt.close(fig)
+    return buf.getvalue()
+
+
+class _AnalytixPDF(FPDF):
+    def header(self) -> None:
+        self.set_fill_color(9, 13, 22)  # Midnight Slate
+        self.rect(0, 0, 210, 18, "F")
+        self.set_fill_color(16, 185, 129)  # Emerald accent stripe
+        self.rect(0, 18, 210, 1.5, "F")
+        self.set_xy(12, 5)
+        self.set_font("Helvetica", "B", 11)
+        self.set_text_color(255, 255, 255)
+        self.cell(0, 8, "ANALYTIX  |  Executive Intelligence Report", align="L")
+        self.set_xy(12, 5)
+        self.set_font("Helvetica", "", 8.5)
+        self.set_text_color(226, 232, 240)
+        self.cell(0, 8, datetime.now().strftime("%Y-%m-%d %H:%M"), align="R")
+        self.ln(18)
+
+    def footer(self) -> None:
+        self.set_y(-12)
+        self.set_font("Helvetica", "I", 8)
+        self.set_text_color(100, 116, 139)
+        self.cell(0, 8, f"Generated by Analytix  -  Page {self.page_no()}", align="C")
+
+
+def _write_block(pdf: FPDF, line_h: float, text: str) -> None:
+    pdf.set_x(pdf.l_margin)
+    pdf.multi_cell(pdf.epw, line_h, _latin1_safe(text), new_x="LMARGIN", new_y="NEXT")
+
+
+def build_dashboard_pdf_bytes(spec: DashboardSpec) -> bytes:
+    """Build an executive PDF analysis report with KPIs, Agent 3 findings, and rendered charts."""
+    pdf = _AnalytixPDF()
+    pdf.set_margins(12, 12, 12)
+    pdf.set_auto_page_break(auto=True, margin=16)
+    pdf.add_page()
+    pdf.set_x(pdf.l_margin)
+
+    # Title & metadata
+    pdf.set_font("Helvetica", "B", 16)
+    pdf.set_text_color(8, 26, 51)
+    _write_block(pdf, 8, spec.title)
+    pdf.ln(1)
+
+    if spec.source_description:
+        pdf.set_font("Helvetica", "", 9)
+        pdf.set_text_color(71, 85, 105)
+        _write_block(pdf, 5, f"Source: {spec.source_description}")
+    pdf.ln(3)
+
+    # Executive Summary
+    pdf.set_font("Helvetica", "B", 12)
+    pdf.set_text_color(5, 150, 105)
+    _write_block(pdf, 7, "Executive Summary")
+    pdf.set_font("Helvetica", "", 10)
+    pdf.set_text_color(15, 23, 42)
+    _write_block(pdf, 5.5, spec.executive_summary)
+    pdf.ln(4)
+
+    # KPI Summary Table
+    if spec.kpis:
+        pdf.set_font("Helvetica", "B", 12)
+        pdf.set_text_color(29, 112, 216)
+        _write_block(pdf, 7, "Key Performance Indicators")
+        pdf.set_fill_color(241, 245, 249)
+        pdf.set_font("Helvetica", "B", 9.5)
+        pdf.set_text_color(8, 26, 51)
+        pdf.set_x(pdf.l_margin)
+        pdf.cell(68, 7, "Metric", border=1, fill=True)
+        pdf.cell(48, 7, "Value", border=1, fill=True)
+        pdf.cell(70, 7, "Delta / Note", border=1, fill=True, new_x="LMARGIN", new_y="NEXT")
+
+        pdf.set_font("Helvetica", "", 9)
+        for k in spec.kpis:
+            pdf.set_x(pdf.l_margin)
+            pdf.cell(68, 6.5, _latin1_safe(k.label)[:36], border=1)
+            pdf.cell(48, 6.5, _latin1_safe(k.value)[:24], border=1)
+            pdf.cell(70, 6.5, _latin1_safe(k.delta or k.description or "")[:38], border=1, new_x="LMARGIN", new_y="NEXT")
+        pdf.ln(4)
+
+    # Agent 3 Key Findings & Recommendations
+    if spec.key_findings:
+        pdf.set_font("Helvetica", "B", 12)
+        pdf.set_text_color(5, 150, 105)
+        _write_block(pdf, 7, "Key Findings")
+        pdf.set_font("Helvetica", "", 10)
+        pdf.set_text_color(15, 23, 42)
+        for item in spec.key_findings:
+            _write_block(pdf, 5.5, f"* {item}")
+        pdf.ln(3)
+
+    if spec.recommendations:
+        pdf.set_font("Helvetica", "B", 12)
+        pdf.set_text_color(29, 112, 216)
+        _write_block(pdf, 7, "Recommendations")
+        pdf.set_font("Helvetica", "", 10)
+        pdf.set_text_color(15, 23, 42)
+        for rec in spec.recommendations:
+            _write_block(pdf, 5.5, f"* {rec}")
+        pdf.ln(3)
+
+    # Charts Section
+    if spec.charts:
+        pdf.add_page()
+        pdf.set_font("Helvetica", "B", 13)
+        pdf.set_text_color(8, 26, 51)
+        _write_block(pdf, 8, "Visualizations & Chart Selection Rationales")
+        pdf.ln(2)
+
+        for idx, chart in enumerate(spec.charts):
+            if idx > 0 and idx % 2 == 0:
+                pdf.add_page()
+            png_bytes = _render_chart_png(chart)
+            pdf.set_x(pdf.l_margin)
+            pdf.image(io.BytesIO(png_bytes), w=182)
+            pdf.ln(1)
+            pdf.set_font("Helvetica", "I", 8.5)
+            pdf.set_text_color(71, 85, 105)
+            _write_block(pdf, 4.5, f"Rationale: {chart.rationale}")
+            pdf.ln(4)
+
+    raw_out = pdf.output()
+    return bytes(raw_out)
+
+
+def export_dashboard_pdf(spec: DashboardSpec, out_path: str | Path) -> Path:
+    path = Path(out_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(build_dashboard_pdf_bytes(spec))
+    return path
