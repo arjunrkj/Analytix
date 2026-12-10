@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import asyncio
+import io
 import json
 import os
-import subprocess
-import sys
-import time
+import queue
+import threading
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -107,9 +109,45 @@ def set_prompt_and_run(new_prompt: str) -> None:
     st.session_state["trigger_run"] = True
 
 
+def _sync_secrets_to_env() -> None:
+    try:
+        for secret_key in ("GOOGLE_API_KEY", "GEMINI_API_KEY", "KAGGLE_USERNAME", "KAGGLE_KEY", "ADK_MODEL"):
+            if secret_key in st.secrets and str(st.secrets[secret_key]).strip():
+                os.environ[secret_key] = str(st.secrets[secret_key]).strip()
+    except Exception:
+        pass
+
+
+@st.cache_resource
+def load_inprocess_engine() -> tuple[dict[str, Any] | None, str | None]:
+    """Load the backend pipeline & PDF exporter directly in-process (for Streamlit Cloud)."""
+    _sync_secrets_to_env()
+    backend_dir = Path(__file__).resolve().parent.parent / "backend"
+    if not (backend_dir / "agents" / "pipeline.py").exists():
+        return None, f"Backend directory not found at {backend_dir}"
+    if str(backend_dir) not in sys.path:
+        sys.path.insert(0, str(backend_dir))
+    try:
+        import sys as _sys  # noqa: F401
+        from agents.pipeline import stream_analysis_pipeline
+        from config import DATA_SESSIONS_DIR, settings
+        from schemas import DashboardSpec
+        from utils.pdf_export import build_dashboard_pdf_bytes
+
+        return {
+            "settings": settings,
+            "DATA_SESSIONS_DIR": DATA_SESSIONS_DIR,
+            "stream_analysis_pipeline": stream_analysis_pipeline,
+            "DashboardSpec": DashboardSpec,
+            "build_dashboard_pdf_bytes": build_dashboard_pdf_bytes,
+        }, None
+    except Exception as exc:
+        return None, str(exc)
+
+
 def check_backend_health(base_url: str) -> dict[str, Any] | None:
     try:
-        with httpx.Client(timeout=2.5) as client:
+        with httpx.Client(timeout=1.5) as client:
             r = client.get(f"{base_url}/api/health")
             r.raise_for_status()
             return r.json()
@@ -117,77 +155,95 @@ def check_backend_health(base_url: str) -> dict[str, Any] | None:
         return None
 
 
-@st.cache_resource
-def ensure_local_backend(base_url: str) -> subprocess.Popen | None:
-    """Auto-start FastAPI backend inside single-service cloud hosts (e.g., Streamlit Cloud)."""
-    if not base_url.startswith(("http://127.0.0.1:8000", "http://localhost:8000")):
-        return None
-    if check_backend_health(base_url) is not None:
-        return None
-
-    backend_dir = Path(__file__).resolve().parent.parent / "backend"
-    if not (backend_dir / "main.py").exists():
-        return None
-
-    py_exec = sys.executable
-    for candidate in (
-        backend_dir / ".venv" / "Scripts" / "python.exe",
-        backend_dir / ".venv" / "bin" / "python",
-    ):
-        if candidate.exists():
-            py_exec = str(candidate)
-            break
-
-    env = os.environ.copy()
-    env["PYTHONPATH"] = str(backend_dir) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-    try:
-        for secret_key in ("GOOGLE_API_KEY", "GEMINI_API_KEY", "KAGGLE_USERNAME", "KAGGLE_KEY", "ADK_MODEL"):
-            if secret_key in st.secrets and str(st.secrets[secret_key]).strip():
-                env[secret_key] = str(st.secrets[secret_key]).strip()
-    except Exception:
-        pass
-
-    proc = subprocess.Popen(
-        [py_exec, "-m", "uvicorn", "main:app", "--host", "127.0.0.1", "--port", "8000"],
-        cwd=str(backend_dir),
-        env=env,
-    )
-    for _ in range(30):
-        if proc.poll() is not None:
-            break
-        if check_backend_health(base_url) is not None:
-            break
-        time.sleep(0.5)
-    return proc
-
-
-def upload_csv_to_backend(base_url: str, uploaded_file: Any, max_rows: int) -> dict[str, Any]:
-    with httpx.Client(timeout=30.0) as client:
-        files = {"file": (uploaded_file.name, uploaded_file.getvalue(), "text/csv")}
-        r = client.post(f"{base_url}/api/upload", params={"max_rows": max_rows}, files=files)
-        r.raise_for_status()
-        return r.json()
-
-
-def fetch_session_sample(base_url: str, session_id: str) -> list[dict[str, Any]]:
-    try:
-        with httpx.Client(timeout=5.0) as client:
-            r = client.get(f"{base_url}/api/sessions/{session_id}/sample", params={"limit": 50})
-            if r.status_code == 200:
-                return r.json().get("rows", [])
-    except Exception:
-        pass
-    return []
-
-
-def fetch_report_pdf_bytes(base_url: str, dashboard: dict[str, Any]) -> bytes | None:
-    try:
+def upload_csv_to_backend(base_url: str, uploaded_file: Any, max_rows: int, engine: dict[str, Any] | None) -> dict[str, Any]:
+    if engine is None:
         with httpx.Client(timeout=30.0) as client:
-            r = client.post(f"{base_url}/api/report/pdf", json=dashboard)
-            if r.status_code == 200:
-                return r.content
+            files = {"file": (uploaded_file.name, uploaded_file.getvalue(), "text/csv")}
+            r = client.post(f"{base_url}/api/upload", params={"max_rows": max_rows}, files=files)
+            r.raise_for_status()
+            return r.json()
+
+    df = pd.read_csv(io.BytesIO(uploaded_file.getvalue()))
+    if df.empty:
+        raise ValueError("Uploaded CSV contains no rows.")
+    total_rows = len(df)
+    capped_rows = min(max_rows, engine["settings"].max_sample_rows)
+    sampled = False
+    if total_rows > capped_rows:
+        df = df.head(capped_rows)
+        sampled = True
+    sid = uuid.uuid4().hex[:12]
+    sdir = engine["DATA_SESSIONS_DIR"] / sid
+    sdir.mkdir(parents=True, exist_ok=True)
+    df.to_csv(sdir / "raw.csv", index=False)
+    return {
+        "session_id": sid,
+        "filename": uploaded_file.name,
+        "rows_loaded": len(df),
+        "total_rows_in_file": total_rows,
+        "sampled": sampled,
+        "columns": [str(c) for c in df.columns],
+        "sample_note": f"Uploaded '{uploaded_file.name}': {len(df)} rows loaded.",
+    }
+
+
+def fetch_session_sample(base_url: str, session_id: str, engine: dict[str, Any] | None) -> list[dict[str, Any]]:
+    if engine is None:
+        try:
+            with httpx.Client(timeout=5.0) as client:
+                r = client.get(f"{base_url}/api/sessions/{session_id}/sample", params={"limit": 50})
+                if r.status_code == 200:
+                    return r.json().get("rows", [])
+        except Exception:
+            pass
+        return []
+
+    raw_path = engine["DATA_SESSIONS_DIR"] / session_id / "raw.csv"
+    if not raw_path.exists():
+        return []
+    df = pd.read_csv(raw_path).head(50)
+    return df.fillna("").to_dict(orient="records")
+
+
+def fetch_report_pdf_bytes(base_url: str, dashboard: dict[str, Any], engine: dict[str, Any] | None) -> bytes | None:
+    if engine is None:
+        try:
+            with httpx.Client(timeout=30.0) as client:
+                r = client.post(f"{base_url}/api/report/pdf", json=dashboard)
+                if r.status_code == 200:
+                    return r.content
+        except Exception:
+            pass
+        return None
+
+    try:
+        spec = engine["DashboardSpec"].model_validate(dashboard)
+        return engine["build_dashboard_pdf_bytes"](spec)
     except Exception:
-        pass
+        return None
+
+
+def _handle_stream_event(current_event: str, evt: dict[str, Any], status_placeholders: dict[str, Any]) -> dict[str, Any] | None:
+    stage = evt.get("stage")
+    msg = evt.get("message", "")
+    if current_event == "agent_started" and stage in status_placeholders:
+        labels = {
+            "agent_1": "Acquiring dataset...",
+            "agent_2": "Cleaning & profiling metrics...",
+            "agent_3": "Generating charts & report...",
+        }
+        status_placeholders[stage].info(f"⏳ {labels.get(stage, msg)}")
+    elif current_event == "agent_completed" and stage in status_placeholders:
+        done_labels = {
+            "agent_1": "Dataset acquired",
+            "agent_2": "Analysis complete",
+            "agent_3": "Dashboard & report ready",
+        }
+        status_placeholders[stage].success(f"✅ {done_labels.get(stage, msg)}")
+    elif current_event == "warning":
+        st.warning(msg)
+    elif current_event == "pipeline_completed":
+        return evt.get("dashboard")
     return None
 
 
@@ -198,47 +254,70 @@ def stream_analyze(
     max_rows: int,
     use_llm: bool,
     status_placeholders: dict[str, Any],
+    engine: dict[str, Any] | None,
 ) -> dict[str, Any] | None:
-    payload = {
-        "prompt": prompt,
-        "session_id": session_id,
-        "max_rows": max_rows,
-        "use_llm": use_llm,
-    }
-    final_dashboard: dict[str, Any] | None = None
+    if engine is None:
+        payload = {
+            "prompt": prompt,
+            "session_id": session_id,
+            "max_rows": max_rows,
+            "use_llm": use_llm,
+        }
+        final_dashboard: dict[str, Any] | None = None
+        with httpx.Client(timeout=120.0) as client:
+            with client.stream("POST", f"{base_url}/api/analyze/stream", json=payload) as resp:
+                resp.raise_for_status()
+                current_event = "message"
+                for line in resp.iter_lines():
+                    if not line:
+                        continue
+                    if line.startswith("event:"):
+                        current_event = line.split(":", 1)[1].strip()
+                    elif line.startswith("data:"):
+                        evt = json.loads(line.split(":", 1)[1].strip())
+                        res = _handle_stream_event(current_event, evt, status_placeholders)
+                        if res is not None:
+                            final_dashboard = res
+        return final_dashboard
 
-    with httpx.Client(timeout=120.0) as client:
-        with client.stream("POST", f"{base_url}/api/analyze/stream", json=payload) as resp:
-            resp.raise_for_status()
-            current_event = "message"
-            for line in resp.iter_lines():
-                if not line:
-                    continue
-                if line.startswith("event:"):
-                    current_event = line.split(":", 1)[1].strip()
-                elif line.startswith("data:"):
-                    raw_data = line.split(":", 1)[1].strip()
-                    evt = json.loads(raw_data)
-                    stage = evt.get("stage")
-                    msg = evt.get("message", "")
-                    if current_event == "agent_started" and stage in status_placeholders:
-                        labels = {
-                            "agent_1": "Acquiring dataset...",
-                            "agent_2": "Cleaning & profiling metrics...",
-                            "agent_3": "Generating charts & report...",
-                        }
-                        status_placeholders[stage].info(f"⏳ {labels.get(stage, msg)}")
-                    elif current_event == "agent_completed" and stage in status_placeholders:
-                        done_labels = {
-                            "agent_1": "Dataset acquired",
-                            "agent_2": "Analysis complete",
-                            "agent_3": "Dashboard & report ready",
-                        }
-                        status_placeholders[stage].success(f"✅ {done_labels.get(stage, msg)}")
-                    elif current_event == "warning":
-                        st.warning(msg)
-                    elif current_event == "pipeline_completed":
-                        final_dashboard = evt.get("dashboard")
+    # Direct in-process streaming execution (Streamlit Cloud / standalone mode)
+    q: queue.Queue[tuple[str, Any]] = queue.Queue()
+    stream_fn = engine["stream_analysis_pipeline"]
+
+    def _worker() -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+
+        async def _consume() -> None:
+            async for evt in stream_fn(
+                prompt=prompt,
+                session_id=session_id,
+                max_rows=max_rows,
+                use_llm=use_llm,
+            ):
+                q.put(("event", evt))
+
+        try:
+            loop.run_until_complete(_consume())
+        except Exception as exc:
+            q.put(("error", exc))
+        finally:
+            loop.close()
+            q.put(("done", None))
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+    final_dashboard = None
+    while True:
+        kind, payload = q.get()
+        if kind == "done":
+            break
+        if kind == "error":
+            raise payload
+        res = _handle_stream_event(payload.get("event", "message"), payload, status_placeholders)
+        if res is not None:
+            final_dashboard = res
+    t.join(timeout=2.0)
     return final_dashboard
 
 
@@ -332,8 +411,19 @@ with st.sidebar:
 
     with st.expander("🔌 Connections & Advanced", expanded=False):
         backend_url = st.text_input("API Endpoint", value=DEFAULT_BACKEND_URL).rstrip("/")
-        ensure_local_backend(backend_url)
         health = check_backend_health(backend_url)
+        inprocess_engine: dict[str, Any] | None = None
+        engine_err: str | None = None
+        if health is None:
+            inprocess_engine, engine_err = load_inprocess_engine()
+            if inprocess_engine is not None:
+                s = inprocess_engine["settings"]
+                health = {
+                    "status": "ok",
+                    "has_llm_credentials": s.has_llm_credentials(),
+                    "has_kaggle_credentials": s.has_kaggle_credentials(),
+                    "adk_model": s.adk_model,
+                }
         use_llm = st.checkbox(
             "AI Synthesis Enabled",
             value=bool(health and health.get("has_llm_credentials")),
@@ -343,14 +433,14 @@ with st.sidebar:
         if health.get("has_kaggle_credentials"):
             st.success("● Kaggle Connected")
     else:
-        st.error("Analysis engine unreachable.")
+        st.error(f"Analysis engine unreachable. {engine_err or ''}".strip())
 
     st.divider()
     st.subheader("📁 Upload Custom CSV")
     uploaded_file = st.file_uploader("Upload CSV", type=["csv"])
     if uploaded_file is not None and st.button("Use Uploaded CSV", use_container_width=True):
         try:
-            up_res = upload_csv_to_backend(backend_url, uploaded_file, max_rows)
+            up_res = upload_csv_to_backend(backend_url, uploaded_file, max_rows, inprocess_engine)
             st.session_state["uploaded_session"] = up_res
             st.success(f"Loaded '{up_res['filename']}'")
         except Exception as exc:
@@ -404,11 +494,12 @@ if submitted or st.session_state.get("trigger_run"):
                 max_rows=max_rows,
                 use_llm=use_llm,
                 status_placeholders=placeholders,
+                engine=inprocess_engine,
             )
             if dashboard:
                 st.session_state["dashboard"] = dashboard
-                st.session_state["sample_rows"] = fetch_session_sample(backend_url, dashboard["session_id"])
-                st.session_state["report_pdf_bytes"] = fetch_report_pdf_bytes(backend_url, dashboard)
+                st.session_state["sample_rows"] = fetch_session_sample(backend_url, dashboard["session_id"], inprocess_engine)
+                st.session_state["report_pdf_bytes"] = fetch_report_pdf_bytes(backend_url, dashboard, inprocess_engine)
         except Exception as exc:
             st.error(f"Pipeline execution error: {exc}")
 
@@ -422,7 +513,7 @@ if dashboard:
         st.markdown("<div style='height: 14px;'></div>", unsafe_allow_html=True)
         pdf_bytes = st.session_state.get("report_pdf_bytes")
         if pdf_bytes is None:
-            pdf_bytes = fetch_report_pdf_bytes(backend_url, dashboard)
+            pdf_bytes = fetch_report_pdf_bytes(backend_url, dashboard, inprocess_engine)
             st.session_state["report_pdf_bytes"] = pdf_bytes
         if pdf_bytes:
             st.download_button(
