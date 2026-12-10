@@ -5,6 +5,7 @@ import io
 import json
 import os
 import queue
+import sys
 import threading
 import uuid
 from pathlib import Path
@@ -128,7 +129,6 @@ def load_inprocess_engine() -> tuple[dict[str, Any] | None, str | None]:
     if str(backend_dir) not in sys.path:
         sys.path.insert(0, str(backend_dir))
     try:
-        import sys as _sys  # noqa: F401
         from agents.pipeline import stream_analysis_pipeline
         from config import DATA_SESSIONS_DIR, settings
         from schemas import DashboardSpec
