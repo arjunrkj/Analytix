@@ -38,7 +38,9 @@ def _profile_columns(df: pd.DataFrame) -> list[ColumnProfile]:
             sem = "temporal"
             part_of_whole = False
         elif pd.api.types.is_numeric_dtype(s):
-            if cardinality <= 10 and ("year" in col_lower or "code" in col_lower or "id" in col_lower):
+            if col_lower in {"sr no", "sr_no", "s.no", "sno", "index", "unnamed: 0", "id", "passengerid"} or col_lower.endswith("_id"):
+                sem = "identifier"
+            elif cardinality <= 10 and ("year" in col_lower or "code" in col_lower or "id" in col_lower):
                 sem = "categorical" if "year" not in col_lower else "temporal"
             else:
                 sem = "continuous_numeric"

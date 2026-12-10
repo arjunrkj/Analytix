@@ -331,49 +331,63 @@ def render_chart(chart: dict[str, Any]) -> None:
     st.subheader(chart["title"])
     st.caption(f"Chart type: `{ctype}` — {chart.get('rationale', '')}")
 
-    if df.empty:
+    if df.empty or x_key not in df.columns:
         st.info("No data points available for this chart.")
         return
 
-    if ctype == "line":
-        fig = px.line(
-            df,
-            x=x_key,
-            y=y_keys,
-            labels={x_key: chart.get("x_label", x_key), "value": chart.get("y_label", "")},
-            markers=len(df) <= 35,
-            color_discrete_sequence=THEME_PALETTE,
-        )
-    elif ctype == "area":
-        fig = px.area(
-            df,
-            x=x_key,
-            y=y_keys,
-            labels={x_key: chart.get("x_label", x_key), "value": chart.get("y_label", "")},
-            color_discrete_sequence=THEME_PALETTE,
-        )
+    valid_y_keys = [yk for yk in y_keys if yk in df.columns]
+    if not valid_y_keys:
+        st.info("Chart series columns not found in dataset.")
+        return
+
+    if ctype in {"line", "area"}:
+        fig = go.Figure()
+        mode = "lines+markers" if len(df) <= 35 else "lines"
+        for idx, yk in enumerate(valid_y_keys):
+            y_series = pd.to_numeric(df[yk], errors="coerce")
+            color = THEME_PALETTE[idx % len(THEME_PALETTE)]
+            fig.add_trace(
+                go.Scatter(
+                    x=df[x_key],
+                    y=y_series,
+                    mode=mode,
+                    name=yk.replace("_", " "),
+                    line=dict(color=color, width=2.2),
+                    fill="tozeroy" if ctype == "area" and idx == 0 else None,
+                    connectgaps=True,
+                )
+            )
+        fig.update_xaxes(title_text=chart.get("x_label", x_key))
+        fig.update_yaxes(title_text=chart.get("y_label", ""))
     elif ctype in {"bar", "histogram"}:
+        yk = valid_y_keys[0]
+        df[yk] = pd.to_numeric(df[yk], errors="coerce")
         fig = px.bar(
             df,
             x=x_key,
-            y=y_keys[0],
-            labels={x_key: chart.get("x_label", x_key), y_keys[0]: chart.get("y_label", y_keys[0])},
+            y=yk,
+            labels={x_key: chart.get("x_label", x_key), yk: chart.get("y_label", yk)},
             color_discrete_sequence=["#10B981" if ctype == "bar" else "#38BDF8"],
         )
     elif ctype == "pie":
+        yk = valid_y_keys[0]
+        df[yk] = pd.to_numeric(df[yk], errors="coerce")
         fig = px.pie(
             df,
             names=x_key,
-            values=y_keys[0],
+            values=yk,
             hole=0.42,
             color_discrete_sequence=THEME_PALETTE,
         )
     elif ctype == "scatter":
+        yk = valid_y_keys[0]
+        df[x_key] = pd.to_numeric(df[x_key], errors="coerce")
+        df[yk] = pd.to_numeric(df[yk], errors="coerce")
         fig = px.scatter(
             df,
             x=x_key,
-            y=y_keys[0],
-            labels={x_key: chart.get("x_label", x_key), y_keys[0]: chart.get("y_label", y_keys[0])},
+            y=yk,
+            labels={x_key: chart.get("x_label", x_key), yk: chart.get("y_label", yk)},
             color_discrete_sequence=["#F59E0B"],
         )
     else:
@@ -458,7 +472,7 @@ with st.form("analyze_form"):
         prompt_text = st.text_input(
             "What would you like to analyze?",
             key="prompt_input",
-            placeholder="...",
+            placeholder="e.g., Credit fraud intelligence, India startup ecosystem, NVDA stock...",
         )
     with btn_col:
         st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
